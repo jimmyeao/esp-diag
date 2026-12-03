@@ -1,0 +1,34 @@
+# Minimal device that broadcasts BLE Diag packets.
+# To add it to an existing device, copy only the `external_components:` and `ble_diag:` blocks.
+
+esphome:
+  name: diag-test
+
+esp32:
+  board: esp32dev          # any ESP32 with Bluetooth: ESP32, C3, S3, C6, H2 (not S2)
+  framework:
+    type: esp-idf
+
+logger:
+
+api:
+
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+external_components:
+  # While developing: point at this folder.
+  - source:
+      type: local
+      path: components
+  # On your own devices, use the published version instead:
+  # - source: github://jimmyeao/esp-diag
+  #   components: [ble_diag]
+
+ble_diag:
+  update_interval: 5s      # how often the broadcast values refresh
+  # company_id: 0xFFFF     # default: the Bluetooth SIG "testing" ID

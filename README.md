@@ -1,0 +1,62 @@
+# ESP Diag: ESPHome health over Bluetooth
+
+An ESPHome external component that makes an ESP32 broadcast its own health
+in its Bluetooth advertisements:
+
+- Wi-Fi signal strength and channel
+- Wi-Fi dropouts and Home Assistant disconnects since boot
+- Why it last restarted (crash, hang, brownout, power-on…)
+- Uptime
+- Free memory, and the lowest it has been since boot
+
+A phone or computer reads it just by **scanning**: no pairing and no connection.
+It keeps working when the device's Wi-Fi is down, which is when you need it most.
+
+## Install
+
+Add this to any ESP32 device's YAML, then install the update as usual (over Wi-Fi is fine):
+
+```yaml
+external_components:
+  - source: github://jimmyeao/esp-diag
+    components: [ble_diag]
+
+ble_diag:
+```
+
+Options:
+
+```yaml
+ble_diag:
+  update_interval: 5s    # how often the broadcast values refresh (default 5s)
+  company_id: 0xFFFF     # Bluetooth company ID in the packet (default 0xFFFF, the "testing" ID)
+```
+
+### Requirements
+
+- **An ESP32 with Bluetooth:** ESP32, C3, S3, C6 or H2. The ESP32-S2 and ESP8266 have no Bluetooth.
+- **ESPHome 2026.11 or newer.** It's tested with 2026.11.2 and the ESP-IDF framework (ESPHome's default for ESP32).
+- **Room for Bluetooth.** It adds a few hundred KB of firmware and some RAM. Very large configs (cameras,
+  big displays) on boards without PSRAM may not fit.
+
+It shares Bluetooth broadcasting with other ESPHome components (`bluetooth_proxy`, `esp32_ble_server`,
+`improv_ble`), so it can sit alongside them.
+
+## Checking it works
+
+Use a generic BLE scanner app such as nRF Connect. Find the device by its ESPHome name and look for
+manufacturer data starting `0xFFFF` followed by `E1`. The values change every few seconds.
+
+The byte layout, and what each field can tell you, is in [PROTOCOL.md](PROTOCOL.md).
+
+## Files
+
+- [`esphome/components/ble_diag/`](esphome/components/ble_diag/): the component.
+- [`esphome/example.yaml`](esphome/example.yaml): a minimal device using it.
+- [`esphome/test-dropout.yaml`](esphome/test-dropout.yaml): a test build with a button that takes the
+  device off Wi-Fi for 20 s, for testing the dropout counter without turning your router off.
+  For testing only; don't add it to real devices.
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).

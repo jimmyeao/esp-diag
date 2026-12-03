@@ -1,0 +1,8 @@
+secrets.yaml
+.venv/
+.esphome/
+__pycache__/
+.DS_Store
+
+# The iOS app is kept local for now
+ios/

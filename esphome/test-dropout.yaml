@@ -1,0 +1,19 @@
+# Test build: example.yaml plus a button that simulates a Wi-Fi dropout,
+# so the ble_diag drop counter can be tested without turning the router off.
+# Press it from a browser at http://<device-ip>/ or with curl.
+
+packages:
+  base: !include example.yaml
+
+web_server:
+  port: 80
+
+button:
+  - platform: template
+    name: "Simulate Wi-Fi dropout"
+    id: simulate_dropout
+    on_press:
+      - logger.log: "Simulating Wi-Fi dropout for 20 s"
+      - wifi.disable:
+      - delay: 20s
+      - wifi.enable:
