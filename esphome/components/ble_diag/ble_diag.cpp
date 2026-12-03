@@ -34,6 +34,17 @@ void BLEDiag::setup() {
   this->device_id_[1] = mac[4];
   this->device_id_[2] = mac[5];
 
+  // Count restarts across power cycles. One flash write per boot, saved straight away so a device
+  // that crashes soon after starting still counts.
+  this->boots_pref_ = global_preferences->make_preference<uint32_t>(fnv1_hash("ble_diag_boots"), true);
+  uint32_t boots = 0;
+  this->boots_pref_.load(&boots);
+  if (boots < UINT16_MAX)
+    boots++;
+  this->boots_ = boots;
+  this->boots_pref_.save(&boots);
+  global_preferences->sync();
+
 #ifdef USE_BLE_DIAG_OWN_ADVERTISING
   // In units of 0.625 ms, within what Bluetooth allows (20 ms to 10.24 s)
   uint32_t units = this->broadcast_interval_ms_ * 8 / 5;
@@ -50,6 +61,16 @@ void BLEDiag::setup() {
 }
 
 void BLEDiag::loop() {
+  // How long since this ran last: everything else in the main loop ran in between. A long gap means
+  // some component is blocking, which is what leads to task watchdog restarts.
+  const uint32_t now = millis();
+  if (this->last_loop_ms_ != 0) {
+    const uint32_t gap = now - this->last_loop_ms_;
+    if (gap > this->max_loop_ms_)
+      this->max_loop_ms_ = gap;
+  }
+  this->last_loop_ms_ = now;
+
   // Count falling edges. Cheap enough to poll every loop, and needs no wifi:/api: triggers in YAML.
 #ifdef USE_WIFI
   if (wifi::global_wifi_component != nullptr) {
@@ -70,6 +91,47 @@ void BLEDiag::loop() {
 }
 
 void BLEDiag::update() {
+#ifdef USE_WIFI
+  // Which access point it's on. Checked here, not in loop(): asking the Wi-Fi driver isn't free.
+  uint8_t bssid[3]{};
+  if (wifi::global_wifi_component != nullptr && wifi::global_wifi_component->is_connected()) {
+    wifi::bssid_t full = wifi::global_wifi_component->wifi_bssid();
+    bssid[0] = full[3];
+    bssid[1] = full[4];
+    bssid[2] = full[5];
+  }
+  const bool now_on = bssid[0] | bssid[1] | bssid[2];
+  const bool was_on = this->bssid_[0] | this->bssid_[1] | this->bssid_[2];
+  if (now_on) {
+    if (was_on && memcmp(bssid, this->bssid_, 3) != 0)
+      this->ap_changes_ = saturating_inc_(this->ap_changes_);
+    memcpy(this->bssid_, bssid, 3);  // keep the last one while disconnected, to spot a switch on reconnect
+  }
+#endif
+
+  this->updates_++;
+  if (this->updates_ >= INFO_EVERY) {
+    this->updates_ = 0;
+    this->build_info_();
+  } else {
+    this->build_status_();
+  }
+
+#ifdef USE_BLE_DIAG_OWN_ADVERTISING
+  this->broadcast_();
+#else
+  esp32_ble::global_ble->advertising_set_manufacturer_data(this->payload_);
+
+  if (!this->advertising_requested_) {
+    // Reference counted: other BLE components keep their own requests.
+    esp32_ble::global_ble->advertising_start();
+    this->advertising_requested_ = true;
+  }
+#endif
+
+}
+
+void BLEDiag::build_status_() {
   uint8_t flags = 0;
   int8_t rssi = RSSI_UNKNOWN;
   uint8_t channel = 0;
@@ -109,20 +171,36 @@ void BLEDiag::update() {
   put_le16_(&p[18], free_kb > UINT16_MAX ? UINT16_MAX : free_kb);
   put_le16_(&p[20], min_free_kb > UINT16_MAX ? UINT16_MAX : min_free_kb);
 
-#ifdef USE_BLE_DIAG_OWN_ADVERTISING
-  this->broadcast_();
-#else
-  esp32_ble::global_ble->advertising_set_manufacturer_data(p);
-
-  if (!this->advertising_requested_) {
-    // Reference counted: other BLE components keep their own requests.
-    esp32_ble::global_ble->advertising_start();
-    this->advertising_requested_ = true;
-  }
-#endif
-
   ESP_LOGV(TAG, "rssi=%d ch=%u wifi_drops=%u api_drops=%u up=%us heap=%uk min=%uk", rssi, channel,
            this->wifi_drops_, this->api_drops_, (unsigned) uptime_s, (unsigned) free_kb, (unsigned) min_free_kb);
+}
+
+void BLEDiag::build_info_() {
+  // Things that change rarely, so they don't need to go out every second. See PROTOCOL.md.
+  std::vector<uint8_t> &p = this->payload_;
+  p.assign(PAYLOAD_SIZE, 0);
+  put_le16_(&p[0], this->company_id_);
+  p[2] = INFO_MAGIC | INFO_VERSION;
+  p[3] = this->device_id_[0];
+  p[4] = this->device_id_[1];
+  p[5] = this->device_id_[2];
+#ifdef USE_WIFI
+  const bool connected = wifi::global_wifi_component != nullptr && wifi::global_wifi_component->is_connected();
+#else
+  const bool connected = false;
+#endif
+  if (connected)
+    memcpy(&p[6], this->bssid_, 3);
+  p[9] = this->esphome_version_[0];
+  p[10] = this->esphome_version_[1];
+  p[11] = this->esphome_version_[2];
+  put_le16_(&p[12], this->boots_);
+  put_le16_(&p[14], this->max_loop_ms_ > UINT16_MAX ? UINT16_MAX : this->max_loop_ms_);
+  put_le16_(&p[16], this->ap_changes_);
+  this->max_loop_ms_ = 0;
+
+  ESP_LOGV(TAG, "info: ap=%02X%02X%02X boots=%u loop_max=%ums ap_changes=%u", p[6], p[7], p[8], this->boots_,
+           (unsigned) (p[14] | p[15] << 8), this->ap_changes_);
 }
 
 #ifdef USE_BLE_DIAG_OWN_ADVERTISING

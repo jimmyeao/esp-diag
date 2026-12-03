@@ -3,6 +3,7 @@
 #include <vector>
 
 #include "esphome/core/component.h"
+#include "esphome/core/preferences.h"
 
 #ifdef USE_ESP32
 
@@ -16,6 +17,10 @@ namespace esphome::ble_diag {
 static constexpr uint8_t PROTOCOL_VERSION = 1;
 static constexpr uint8_t MAGIC = 0xE0;
 static constexpr size_t PAYLOAD_SIZE = 22;
+/// Every INFO_EVERY-th update sends the info packet (magic 0xD) instead of the status packet.
+static constexpr uint8_t INFO_MAGIC = 0xD0;
+static constexpr uint8_t INFO_VERSION = 1;
+static constexpr uint8_t INFO_EVERY = 5;
 
 class BLEDiag : public PollingComponent {
  public:
@@ -27,6 +32,11 @@ class BLEDiag : public PollingComponent {
 
   void set_company_id(uint16_t company_id) { this->company_id_ = company_id; }
   void set_broadcast_interval(uint32_t ms) { this->broadcast_interval_ms_ = ms; }
+  void set_esphome_version(uint8_t year, uint8_t month, uint8_t patch) {
+    this->esphome_version_[0] = year;
+    this->esphome_version_[1] = month;
+    this->esphome_version_[2] = patch;
+  }
 
 #ifdef USE_BLE_DIAG_OWN_ADVERTISING
   void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param);
@@ -45,6 +55,19 @@ class BLEDiag : public PollingComponent {
   bool api_was_connected_{false};
   uint16_t wifi_drops_{0};
   uint16_t api_drops_{0};
+
+  void build_status_();
+  void build_info_();
+
+  // For the info packet
+  uint8_t esphome_version_[3]{};  // year - 2000, month, patch; 0s if unknown
+  ESPPreferenceObject boots_pref_;
+  uint16_t boots_{0};
+  uint8_t bssid_[3]{};  // last 3 bytes of the access point's address, 0s when not connected
+  uint16_t ap_changes_{0};
+  uint32_t last_loop_ms_{0};
+  uint32_t max_loop_ms_{0};  // longest gap between two loops since the last info packet
+  uint8_t updates_{0};
 
   uint32_t broadcast_interval_ms_{500};
   std::vector<uint8_t> payload_;

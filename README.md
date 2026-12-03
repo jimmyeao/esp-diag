@@ -8,6 +8,10 @@ in its Bluetooth advertisements:
 - Why it last restarted (crash, hang, brownout, power-on…)
 - Uptime
 - Free memory, and the lowest it has been since boot
+- Which Wi-Fi access point it's on, and how often it has switched (useful on mesh networks)
+- How many times it has started in total, kept across power cuts
+- How long the main loop has been taking: a slow one means a component is blocking
+- Its ESPHome version
 
 A phone or computer reads it just by **scanning**: no pairing and no connection.
 It keeps working when the device's Wi-Fi is down, which is when you need it most.

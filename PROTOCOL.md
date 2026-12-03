@@ -1,4 +1,4 @@
-# ESPHome BLE Diag broadcast format (v1)
+# ESPHome BLE Diag broadcast format
 
 The device puts its health numbers in the **manufacturer-specific data** of its
 normal BLE advertisement. A phone only has to scan: no pairing, no connection.
@@ -33,6 +33,26 @@ Total: **22 bytes**.
 
 Decoders must accept packets **longer** than 22 bytes (future versions append
 fields) and reject anything shorter, or with a different magic nibble.
+
+## Info packet
+
+Every fifth update the device sends an **info packet** in place of the status packet above. It holds
+things that rarely change. It has its own magic nibble, `0xD`, so decoders that only know the status
+packet ignore it. With the default 1 s update, it goes out every 5 s.
+
+| Offset | Size | Field            | Notes |
+|-------:|-----:|------------------|-------|
+| 0      | 2    | company_id       | As in the status packet. |
+| 2      | 1    | magic_version    | High nibble `0xD`, low nibble = info version. v1 → `0xD1`. |
+| 3      | 3    | device_id        | As in the status packet. |
+| 6      | 3    | access_point     | Last 3 bytes of the Wi-Fi access point's address (BSSID). All `0` when not connected. On a mesh network this says which node the device is on. |
+| 9      | 3    | esphome_version  | Year − 2000, month, patch: `26 11 2` is ESPHome 2026.11.2. All `0` if unknown. |
+| 12     | 2    | boots            | uint16. Times the device has started since `ble_diag` was installed, kept across power cuts. |
+| 14     | 2    | max_loop_ms      | uint16. Longest time ESPHome's main loop took to come round, since the last info packet. Around 16 ms is idle; hundreds mean a component is blocking, which leads to task watchdog restarts. |
+| 16     | 2    | ap_changes       | uint16. Times it moved to a different access point since boot. |
+| 18     | 4    | reserved         | `0`. |
+
+Decoders must accept longer info packets too, and reject shorter ones.
 
 ## Reset reasons (`esp_reset_reason_t`)
 

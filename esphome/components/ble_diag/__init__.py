@@ -4,6 +4,7 @@ See PROTOCOL.md at the repository root for the byte layout.
 """
 
 import logging
+import re
 
 import esphome.codegen as cg
 from esphome.components import esp32_ble
@@ -11,7 +12,7 @@ from esphome.components.esp32 import add_idf_sdkconfig_option, get_esp32_variant
 from esphome.components.esp32.const import VARIANT_ESP32
 from esphome.components.esp32_ble import CONF_BLE_ID
 import esphome.config_validation as cv
-from esphome.const import CONF_ID
+from esphome.const import CONF_ID, __version__ as ESPHOME_VERSION
 from esphome.core import CORE
 
 _LOGGER = logging.getLogger(__name__)
@@ -53,6 +54,10 @@ async def to_code(config):
     await cg.register_component(var, config)
     cg.add(var.set_company_id(config[CONF_COMPANY_ID]))
     cg.add(var.set_broadcast_interval(config[CONF_BROADCAST_INTERVAL]))
+    # Broadcast in the info packet, so the app can spot devices left on old firmware
+    if m := re.match(r"(\d{4})\.(\d+)\.(\d+)", ESPHOME_VERSION):
+        year, month, patch = (int(x) for x in m.groups())
+        cg.add(var.set_esphome_version(max(0, min(255, year - 2000)), min(month, 255), min(patch, 255)))
 
     if _shares_advertising():
         cg.add_define("USE_ESP32_BLE_ADVERTISING")
