@@ -75,7 +75,9 @@ void BLEDiag::update() {
   const uint32_t free_kb = heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024;
   const uint32_t min_free_kb = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL) / 1024;
 
-  std::vector<uint8_t> p(PAYLOAD_SIZE, 0);
+  // Reused every update: no heap churn on devices that are already short of memory
+  std::vector<uint8_t> &p = this->payload_;
+  p.assign(PAYLOAD_SIZE, 0);
   put_le16_(&p[0], this->company_id_);
   p[2] = MAGIC | PROTOCOL_VERSION;
   p[3] = this->device_id_[0];

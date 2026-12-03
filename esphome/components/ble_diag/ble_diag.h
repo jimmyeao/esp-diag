@@ -1,5 +1,7 @@
 #pragma once
 
+#include <vector>
+
 #include "esphome/core/component.h"
 
 #ifdef USE_ESP32
@@ -36,6 +38,7 @@ class BLEDiag : public PollingComponent {
   uint16_t api_drops_{0};
 
   bool advertising_requested_{false};
+  std::vector<uint8_t> payload_;
 };
 
 }  // namespace esphome::ble_diag
