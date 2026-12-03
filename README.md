@@ -28,9 +28,16 @@ Options:
 
 ```yaml
 ble_diag:
-  update_interval: 5s    # how often the broadcast values refresh (default 5s)
-  company_id: 0xFFFF     # Bluetooth company ID in the packet (default 0xFFFF, the "testing" ID)
+  update_interval: 1s         # how often the broadcast values refresh (default 1s)
+  broadcast_interval: 500ms   # how often the broadcast goes out (default 500ms, 100ms to 10s)
+  company_id: 0xFFFF          # Bluetooth company ID in the packet (default 0xFFFF, the "testing" ID)
 ```
+
+### Radio use
+
+On its own, `ble_diag` sends one short broadcast every 500 ms that phones can read but not connect to.
+That takes well under 1% of the radio's time, which the ESP32 shares with Wi-Fi, so it's fine to put on
+dozens of devices in one house.
 
 ### Requirements
 
@@ -39,13 +46,15 @@ ble_diag:
 - **Room for Bluetooth.** It adds a few hundred KB of firmware and some RAM. Very large configs (cameras,
   big displays) on boards without PSRAM may not fit.
 
-It shares Bluetooth broadcasting with other ESPHome components (`bluetooth_proxy`, `esp32_ble_server`,
-`improv_ble`), so it can sit alongside them.
+It can sit alongside other ESPHome Bluetooth components. A `bluetooth_proxy` makes no difference.
+With a component that broadcasts too (`esp32_ble_server`, `improv_ble`, `esp32_ble_beacon`), `ble_diag`
+shares ESPHome's broadcasting instead: that uses ESPHome's own timing (every 20 to 40 ms) and ignores
+`broadcast_interval`.
 
 ## Checking it works
 
 Use a generic BLE scanner app such as nRF Connect. Find the device by its ESPHome name and look for
-manufacturer data starting `0xFFFF` followed by `E1`. The values change every few seconds.
+manufacturer data starting `0xFFFF` followed by `E1`. The values change every second.
 
 The byte layout, and what each field can tell you, is in [PROTOCOL.md](PROTOCOL.md).
 

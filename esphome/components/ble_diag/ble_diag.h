@@ -6,6 +6,10 @@
 
 #ifdef USE_ESP32
 
+#ifdef USE_BLE_DIAG_OWN_ADVERTISING
+#include <esp_gap_ble_api.h>
+#endif
+
 namespace esphome::ble_diag {
 
 /// Payload format version; bump when fields change meaning. See PROTOCOL.md.
@@ -22,6 +26,11 @@ class BLEDiag : public PollingComponent {
   float get_setup_priority() const override;
 
   void set_company_id(uint16_t company_id) { this->company_id_ = company_id; }
+  void set_broadcast_interval(uint32_t ms) { this->broadcast_interval_ms_ = ms; }
+
+#ifdef USE_BLE_DIAG_OWN_ADVERTISING
+  void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param);
+#endif
 
  protected:
   static void put_le16_(uint8_t *out, uint16_t value);
@@ -37,8 +46,20 @@ class BLEDiag : public PollingComponent {
   uint16_t wifi_drops_{0};
   uint16_t api_drops_{0};
 
-  bool advertising_requested_{false};
+  uint32_t broadcast_interval_ms_{500};
   std::vector<uint8_t> payload_;
+
+#ifdef USE_BLE_DIAG_OWN_ADVERTISING
+  // Nothing else on the device advertises, so ble_diag runs advertising itself: slowly, and
+  // scannable but not connectable. See broadcast_() in ble_diag.cpp.
+  void broadcast_();
+  esp_ble_adv_params_t adv_params_{};
+  bool adv_started_{false};
+  bool adv_start_pending_{false};
+#else
+  // Sharing esp32_ble's advertising with other components (Improv, a BLE server, a beacon)
+  bool advertising_requested_{false};
+#endif
 };
 
 }  // namespace esphome::ble_diag

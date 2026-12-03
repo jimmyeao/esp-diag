@@ -21,6 +21,11 @@ DEPENDENCIES = ["esp32"]
 CODEOWNERS = []
 
 CONF_COMPANY_ID = "company_id"
+CONF_BROADCAST_INTERVAL = "broadcast_interval"
+
+# Components that advertise through esp32_ble's shared advertiser. With any of these, ble_diag
+# shares it too; otherwise it advertises by itself, more slowly (see broadcast_() in ble_diag.cpp).
+_SHARED_ADVERTISERS = ("esp32_ble_server", "esp32_ble_beacon", "improv_ble")
 
 ble_diag_ns = cg.esphome_ns.namespace("ble_diag")
 BLEDiag = ble_diag_ns.class_("BLEDiag", cg.PollingComponent)
@@ -31,8 +36,14 @@ CONFIG_SCHEMA = cv.Schema(
         cv.GenerateID(CONF_BLE_ID): cv.use_id(esp32_ble.ESP32BLE),
         # 0xFFFF is the Bluetooth SIG ID reserved for testing / unregistered use.
         cv.Optional(CONF_COMPANY_ID, default=0xFFFF): cv.hex_uint16_t,
+        # How often the broadcast goes out. Readings change every update_interval; sending each
+        # one about twice lets a phone catch it without filling the airwaves.
+        cv.Optional(CONF_BROADCAST_INTERVAL, default="500ms"): cv.All(
+            cv.positive_time_period_milliseconds,
+            cv.Range(min=cv.TimePeriod(milliseconds=100), max=cv.TimePeriod(seconds=10)),
+        ),
     }
-).extend(cv.polling_component_schema("5s"))
+).extend(cv.polling_component_schema("1s"))
 
 FINAL_VALIDATE_SCHEMA = esp32_ble.validate_variant
 
@@ -41,11 +52,24 @@ async def to_code(config):
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
     cg.add(var.set_company_id(config[CONF_COMPANY_ID]))
+    cg.add(var.set_broadcast_interval(config[CONF_BROADCAST_INTERVAL]))
 
-    cg.add_define("USE_ESP32_BLE_ADVERTISING")
-    cg.add_define("USE_ESP32_BLE_UUID")
+    if _shares_advertising():
+        cg.add_define("USE_ESP32_BLE_ADVERTISING")
+        cg.add_define("USE_ESP32_BLE_UUID")
+    else:
+        cg.add_define("USE_BLE_DIAG_OWN_ADVERTISING")
+        parent = await cg.get_variable(config[CONF_BLE_ID])
+        esp32_ble.register_gap_event_handler(parent, var)
     request_bluetooth()
     _prefer_psram_for_bluetooth()
+
+
+def _shares_advertising() -> bool:
+    """Whether something else on the device also advertises, so ble_diag must share."""
+    if any(name in CORE.loaded_integrations for name in _SHARED_ADVERTISERS):
+        return True
+    return bool(CORE.config.get("esp32_ble", {}).get("advertising", False))
 
 
 def _prefer_psram_for_bluetooth() -> None:

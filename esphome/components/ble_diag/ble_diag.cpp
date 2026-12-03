@@ -2,6 +2,8 @@
 
 #ifdef USE_ESP32
 
+#include <algorithm>
+#include <cstring>
 #include <vector>
 
 #include <esp_heap_caps.h>
@@ -31,6 +33,20 @@ void BLEDiag::setup() {
   this->device_id_[0] = mac[3];
   this->device_id_[1] = mac[4];
   this->device_id_[2] = mac[5];
+
+#ifdef USE_BLE_DIAG_OWN_ADVERTISING
+  // In units of 0.625 ms, within what Bluetooth allows (20 ms to 10.24 s)
+  uint32_t units = this->broadcast_interval_ms_ * 8 / 5;
+  units = units < 0x20 ? 0x20 : (units > 0x4000 ? 0x4000 : units);
+  this->adv_params_.adv_int_min = static_cast<uint16_t>(units);
+  this->adv_params_.adv_int_max = static_cast<uint16_t>(units);
+  // Scannable so phones can ask for the name, but not connectable: nothing to connect to
+  this->adv_params_.adv_type = ADV_TYPE_SCAN_IND;
+  this->adv_params_.own_addr_type = BLE_ADDR_TYPE_PUBLIC;
+  this->adv_params_.peer_addr_type = BLE_ADDR_TYPE_PUBLIC;
+  this->adv_params_.channel_map = ADV_CHNL_ALL;
+  this->adv_params_.adv_filter_policy = ADV_FILTER_ALLOW_SCAN_ANY_CON_ANY;
+#endif
 }
 
 void BLEDiag::loop() {
@@ -93,6 +109,9 @@ void BLEDiag::update() {
   put_le16_(&p[18], free_kb > UINT16_MAX ? UINT16_MAX : free_kb);
   put_le16_(&p[20], min_free_kb > UINT16_MAX ? UINT16_MAX : min_free_kb);
 
+#ifdef USE_BLE_DIAG_OWN_ADVERTISING
+  this->broadcast_();
+#else
   esp32_ble::global_ble->advertising_set_manufacturer_data(p);
 
   if (!this->advertising_requested_) {
@@ -100,10 +119,80 @@ void BLEDiag::update() {
     esp32_ble::global_ble->advertising_start();
     this->advertising_requested_ = true;
   }
+#endif
 
   ESP_LOGV(TAG, "rssi=%d ch=%u wifi_drops=%u api_drops=%u up=%us heap=%uk min=%uk", rssi, channel,
            this->wifi_drops_, this->api_drops_, (unsigned) uptime_s, (unsigned) free_kb, (unsigned) min_free_kb);
 }
+
+#ifdef USE_BLE_DIAG_OWN_ADVERTISING
+// ESPHome's shared advertising sends every 20-40 ms and is connectable, which is right for a BLE
+// server but costs a device that only broadcasts about 5% of its radio time, shared with Wi-Fi, and
+// crowds the three advertising channels when there are dozens of devices. So when nothing else on
+// the device advertises, ble_diag advertises by itself, every broadcast_interval.
+void BLEDiag::broadcast_() {
+  if (esp32_ble::global_ble == nullptr || !esp32_ble::global_ble->is_active()) {
+    // Off, or being switched off: advertising stops with the stack, so start again when it's back
+    this->adv_started_ = false;
+    this->adv_start_pending_ = false;
+    return;
+  }
+
+  // Flags, then the reading as manufacturer data (company ID first, as in payload_)
+  uint8_t adv[3 + 2 + PAYLOAD_SIZE];
+  adv[0] = 0x02;
+  adv[1] = ESP_BLE_AD_TYPE_FLAG;
+  adv[2] = ESP_BLE_ADV_FLAG_GEN_DISC | ESP_BLE_ADV_FLAG_BREDR_NOT_SPT;
+  adv[3] = 1 + PAYLOAD_SIZE;
+  adv[4] = ESP_BLE_AD_MANUFACTURER_SPECIFIC_TYPE;
+  memcpy(&adv[5], this->payload_.data(), PAYLOAD_SIZE);
+
+  if (!this->adv_started_) {
+    // The name goes in the scan response, so phones can still show it
+    char name_buffer[esp32_ble::ESP32BLE::DEVICE_NAME_BUFFER_SIZE];
+    const char *name = esp32_ble::global_ble->device_name(name_buffer);
+    size_t len = std::min(strlen(name), esp32_ble::ESP32BLE::DEVICE_NAME_BUFFER_SIZE - 1);
+    uint8_t rsp[2 + esp32_ble::ESP32BLE::DEVICE_NAME_BUFFER_SIZE];
+    rsp[0] = 1 + len;
+    rsp[1] = ESP_BLE_AD_TYPE_NAME_CMPL;
+    memcpy(&rsp[2], name, len);
+    esp_err_t err = esp_ble_gap_config_scan_rsp_data_raw(rsp, 2 + len);
+    if (err != ESP_OK)
+      ESP_LOGW(TAG, "Couldn't set the scan response: %s", esp_err_to_name(err));
+  }
+
+  // Changing the data doesn't interrupt advertising once it's running
+  esp_err_t err = esp_ble_gap_config_adv_data_raw(adv, sizeof(adv));
+  if (err != ESP_OK)
+    ESP_LOGW(TAG, "Couldn't set the advertisement: %s", esp_err_to_name(err));
+}
+
+void BLEDiag::gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param) {
+  switch (event) {
+    case ESP_GAP_BLE_ADV_DATA_RAW_SET_COMPLETE_EVT:
+      if (!this->adv_started_ && !this->adv_start_pending_) {
+        esp_err_t err = esp_ble_gap_start_advertising(&this->adv_params_);
+        if (err == ESP_OK) {
+          this->adv_start_pending_ = true;
+        } else {
+          ESP_LOGW(TAG, "Couldn't start advertising: %s", esp_err_to_name(err));
+        }
+      }
+      break;
+    case ESP_GAP_BLE_ADV_START_COMPLETE_EVT:
+      this->adv_start_pending_ = false;
+      if (param != nullptr && param->adv_start_cmpl.status == ESP_BT_STATUS_SUCCESS) {
+        this->adv_started_ = true;
+        ESP_LOGD(TAG, "Broadcasting every %ums", (unsigned) this->broadcast_interval_ms_);
+      } else {
+        ESP_LOGW(TAG, "Advertising didn't start; will retry");  // on the next update
+      }
+      break;
+    default:
+      break;
+  }
+}
+#endif
 
 void BLEDiag::dump_config() {
   ESP_LOGCONFIG(TAG,
@@ -112,6 +201,11 @@ void BLEDiag::dump_config() {
                 "  Device ID: %02X%02X%02X\n"
                 "  Protocol version: %u",
                 this->company_id_, this->device_id_[0], this->device_id_[1], this->device_id_[2], PROTOCOL_VERSION);
+#ifdef USE_BLE_DIAG_OWN_ADVERTISING
+  ESP_LOGCONFIG(TAG, "  Broadcast interval: %ums (scannable, not connectable)", (unsigned) this->broadcast_interval_ms_);
+#else
+  ESP_LOGCONFIG(TAG, "  Broadcasts: shared with other BLE components (ESPHome's default timing)");
+#endif
   LOG_UPDATE_INTERVAL(this);
 }
 

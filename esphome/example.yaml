@@ -30,5 +30,6 @@ external_components:
   #   components: [ble_diag]
 
 ble_diag:
-  update_interval: 5s      # how often the broadcast values refresh
+  update_interval: 1s      # how often the broadcast values refresh
+  # broadcast_interval: 500ms  # how often the broadcast goes out
   # company_id: 0xFFFF     # default: the Bluetooth SIG "testing" ID
