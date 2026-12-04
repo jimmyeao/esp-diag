@@ -23,6 +23,7 @@ CODEOWNERS = []
 
 CONF_COMPANY_ID = "company_id"
 CONF_BROADCAST_INTERVAL = "broadcast_interval"
+CONF_HISTORY = "history"
 
 # Components that advertise through esp32_ble's shared advertiser. With any of these, ble_diag
 # shares it too; otherwise it advertises by itself, more slowly (see broadcast_() in ble_diag.cpp).
@@ -43,6 +44,9 @@ CONFIG_SCHEMA = cv.Schema(
             cv.positive_time_period_milliseconds,
             cv.Range(min=cv.TimePeriod(milliseconds=100), max=cv.TimePeriod(seconds=10)),
         ),
+        # Keep a week of hourly health on the device and broadcast it, so the app can fill in the time
+        # it wasn't listening. Costs about 1 KB of RTC memory and half the status broadcasts.
+        cv.Optional(CONF_HISTORY, default=True): cv.boolean,
     }
 ).extend(cv.polling_component_schema("1s"))
 
@@ -54,6 +58,7 @@ async def to_code(config):
     await cg.register_component(var, config)
     cg.add(var.set_company_id(config[CONF_COMPANY_ID]))
     cg.add(var.set_broadcast_interval(config[CONF_BROADCAST_INTERVAL]))
+    cg.add(var.set_history(config[CONF_HISTORY]))
     # Broadcast in the info packet, so the app can spot devices left on old firmware
     if m := re.match(r"(\d{4})\.(\d+)\.(\d+)", ESPHOME_VERSION):
         year, month, patch = (int(x) for x in m.groups())

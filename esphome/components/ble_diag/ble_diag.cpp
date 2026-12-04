@@ -6,6 +6,7 @@
 #include <cstring>
 #include <vector>
 
+#include <esp_attr.h>
 #include <esp_heap_caps.h>
 #include <esp_system.h>
 
@@ -27,6 +28,32 @@ static const char *const TAG = "ble_diag";
 
 static constexpr int8_t RSSI_UNKNOWN = -127;
 
+// Survives soft restarts (crashes, watchdogs, OTA), not power cuts. Checked by its magic numbers at boot;
+// the low byte is the layout version, so firmware with a different layout starts afresh.
+static constexpr uint32_t HISTORY_STATE_MAGIC = 0xB1D1A601;
+static RTC_NOINIT_ATTR HistoryState rtc_history;
+// Bucket numbers wrap here rather than at 65536, so number % HISTORY_BUCKETS stays in step with the ring.
+static constexpr uint32_t HISTORY_NUMBER_WRAP = HISTORY_BUCKETS * (65536 / HISTORY_BUCKETS);
+
+static uint8_t nibble_inc(uint8_t drops, bool high) {
+  const uint8_t n = high ? drops >> 4 : drops & 0x0F;
+  if (n == 15)
+    return drops;
+  return high ? drops + 0x10 : drops + 1;
+}
+
+static uint8_t stall_level(uint32_t gap_ms) {
+  if (gap_ms >= 5000)
+    return 5;
+  if (gap_ms >= 2000)
+    return 4;
+  if (gap_ms >= 1000)
+    return 3;
+  if (gap_ms >= 500)
+    return 2;
+  return gap_ms >= 250 ? 1 : 0;
+}
+
 void BLEDiag::setup() {
   uint8_t mac[6];
   get_mac_address_raw(mac);
@@ -44,6 +71,9 @@ void BLEDiag::setup() {
   this->boots_ = boots;
   this->boots_pref_.save(&boots);
   global_preferences->sync();
+
+  if (this->history_)
+    this->history_start_();
 
 #ifdef USE_BLE_DIAG_OWN_ADVERTISING
   // In units of 0.625 ms, within what Bluetooth allows (20 ms to 10.24 s)
@@ -64,30 +94,49 @@ void BLEDiag::loop() {
   // How long since this ran last: everything else in the main loop ran in between. A long gap means
   // some component is blocking, which is what leads to task watchdog restarts.
   const uint32_t now = millis();
+  uint32_t gap = 0;
   if (this->last_loop_ms_ != 0) {
-    const uint32_t gap = now - this->last_loop_ms_;
+    gap = now - this->last_loop_ms_;
     if (gap > this->max_loop_ms_)
       this->max_loop_ms_ = gap;
   }
   this->last_loop_ms_ = now;
+  bool wifi_now = false, api_now = false;
 
   // Count falling edges. Cheap enough to poll every loop, and needs no wifi:/api: triggers in YAML.
 #ifdef USE_WIFI
   if (wifi::global_wifi_component != nullptr) {
     bool connected = wifi::global_wifi_component->is_connected();
-    if (this->wifi_was_connected_ && !connected)
+    if (this->wifi_was_connected_ && !connected) {
       this->wifi_drops_ = saturating_inc_(this->wifi_drops_);
+      if (this->history_)
+        rtc_history.drops = nibble_inc(rtc_history.drops, true);
+    }
     this->wifi_was_connected_ = connected;
+    wifi_now = connected;
   }
 #endif
 #ifdef USE_API
   if (api::global_api_server != nullptr) {
     bool connected = api::global_api_server->is_connected();
-    if (this->api_was_connected_ && !connected)
+    if (this->api_was_connected_ && !connected) {
       this->api_drops_ = saturating_inc_(this->api_drops_);
+      if (this->history_)
+        rtc_history.drops = nibble_inc(rtc_history.drops, false);
+    }
     this->api_was_connected_ = connected;
+    api_now = connected;
   }
 #endif
+
+  // Connected time, since boot (info packet) and per hour (history)
+  this->up_ms_ += gap;
+  if (wifi_now)
+    this->wifi_up_ms_ += gap;
+  if (api_now)
+    this->api_up_ms_ += gap;
+  if (this->history_)
+    this->history_tick_(gap, wifi_now, api_now);
 }
 
 void BLEDiag::update() {
@@ -109,6 +158,32 @@ void BLEDiag::update() {
   }
 #endif
 
+#ifdef USE_WIFI
+  // Signal for this hour's history: sampled once an update, which is plenty for an hourly average
+  if (this->history_ && wifi::global_wifi_component != nullptr && wifi::global_wifi_component->is_connected()) {
+    const int rssi = wifi::global_wifi_component->wifi_rssi();
+    if (rssi < 0 && rssi > RSSI_UNKNOWN) {
+      const uint8_t level = static_cast<uint8_t>(-rssi);
+      rtc_history.rssi_sum += level;
+      rtc_history.rssi_count++;
+      if (level > rtc_history.rssi_min)
+        rtc_history.rssi_min = level;
+    }
+  }
+#endif
+
+  // History packets share the airtime with status packets. When there's time for two broadcasts per update,
+  // the history packet goes out half way through; otherwise every other update sends one instead.
+  const bool split = this->history_ && this->broadcast_interval_ms_ * 2 <= this->get_update_interval();
+  if (this->history_ && !split) {
+    this->history_turn_ = !this->history_turn_;
+    if (this->history_turn_) {
+      this->build_history_();
+      this->send_();
+      return;
+    }
+  }
+
   this->updates_++;
   if (this->updates_ >= INFO_EVERY) {
     this->updates_ = 0;
@@ -116,7 +191,17 @@ void BLEDiag::update() {
   } else {
     this->build_status_();
   }
+  this->send_();
 
+  if (split) {
+    this->set_timeout("history", this->broadcast_interval_ms_, [this]() {
+      this->build_history_();
+      this->send_();
+    });
+  }
+}
+
+void BLEDiag::send_() {
 #ifdef USE_BLE_DIAG_OWN_ADVERTISING
   this->broadcast_();
 #else
@@ -128,7 +213,117 @@ void BLEDiag::update() {
     this->advertising_requested_ = true;
   }
 #endif
+}
 
+void BLEDiag::history_start_() {
+  HistoryState &h = rtc_history;
+  const esp_reset_reason_t reason = esp_reset_reason();
+  const bool valid = h.magic == HISTORY_STATE_MAGIC && h.magic_end == HISTORY_STATE_MAGIC &&
+                     h.filled <= HISTORY_BUCKETS && h.current < HISTORY_NUMBER_WRAP &&
+                     h.elapsed_ms <= HISTORY_BUCKET_MS;
+  // RTC memory holds garbage after a power cut, which the magic numbers almost always catch. Power-on
+  // resets clear it anyway, to be sure.
+  if (!valid || reason == ESP_RST_POWERON) {
+    memset(&h, 0, sizeof(h));
+    h.magic = HISTORY_STATE_MAGIC;
+    h.magic_end = HISTORY_STATE_MAGIC;
+    ESP_LOGD(TAG, "History: starting afresh");
+  } else {
+    ESP_LOGD(TAG, "History: kept %u hours across the restart", h.filled);
+  }
+  // Mark the start in this hour, with the latest reason if it restarted more than once
+  h.events = (h.events & 0x70) | 0x80 | (static_cast<uint8_t>(reason) & 0x0F);
+}
+
+void BLEDiag::history_tick_(uint32_t gap_ms, bool wifi, bool api) {
+  HistoryState &h = rtc_history;
+  h.elapsed_ms += gap_ms;
+  if (wifi)
+    h.wifi_up_ms += gap_ms;
+  if (api)
+    h.api_up_ms += gap_ms;
+  const uint8_t stall = stall_level(gap_ms);
+  if (stall > ((h.events >> 4) & 0x07))
+    h.events = (h.events & 0x8F) | (stall << 4);
+  if (h.elapsed_ms >= HISTORY_BUCKET_MS)
+    this->history_close_bucket_();
+}
+
+HistoryBucket BLEDiag::history_current_() const {
+  const HistoryState &h = rtc_history;
+  HistoryBucket b{};
+  b.avg_rssi = h.rssi_count == 0 ? 0 : static_cast<uint8_t>((h.rssi_sum + h.rssi_count / 2) / h.rssi_count);
+  b.min_rssi = h.rssi_min;
+  auto share = [&h](uint32_t up_ms) -> uint8_t {
+    if (h.elapsed_ms == 0)
+      return 0;
+    const uint64_t v = static_cast<uint64_t>(up_ms) * 200 / h.elapsed_ms;
+    return v > 200 ? 200 : static_cast<uint8_t>(v);
+  };
+  b.wifi_up = share(h.wifi_up_ms);
+#ifdef USE_API
+  b.api_up = share(h.api_up_ms);
+#else
+  b.api_up = 255;
+#endif
+  b.drops = h.drops;
+  b.events = h.events;
+  return b;
+}
+
+void BLEDiag::history_close_bucket_() {
+  HistoryState &h = rtc_history;
+  h.buckets[h.current % HISTORY_BUCKETS] = this->history_current_();
+  h.current = (h.current + 1) % HISTORY_NUMBER_WRAP;
+  if (h.filled < HISTORY_BUCKETS)
+    h.filled++;
+  h.elapsed_ms = 0;
+  h.wifi_up_ms = 0;
+  h.api_up_ms = 0;
+  h.rssi_sum = 0;
+  h.rssi_count = 0;
+  h.rssi_min = 0;
+  h.drops = 0;
+  h.events = 0;
+}
+
+void BLEDiag::build_history_() {
+  const HistoryState &h = rtc_history;
+  // Offset 0 is the hour being filled, 1 the hour before, and so on back to `filled`. Turns alternate between
+  // the last day, so a phone that was away overnight catches up within half a minute, and the whole week.
+  const uint16_t last = h.filled;
+  uint16_t &cursor = this->sweep_turn_ ? this->sweep_offset_ : this->recent_offset_;
+  const uint16_t limit = this->sweep_turn_ ? last : std::min<uint16_t>(last, HISTORY_RECENT - 1);
+  if (cursor > limit)
+    cursor = 0;
+  const uint16_t offset = cursor;
+  cursor += 2;
+  this->sweep_turn_ = !this->sweep_turn_;
+
+  std::vector<uint8_t> &p = this->payload_;
+  p.assign(PAYLOAD_SIZE, 0);
+  put_le16_(&p[0], this->company_id_);
+  p[2] = HISTORY_MAGIC | HISTORY_VERSION;
+  p[3] = this->device_id_[0];
+  p[4] = this->device_id_[1];
+  p[5] = this->device_id_[2];
+  put_le16_(&p[6], h.current);
+  const uint32_t age = h.elapsed_ms / 16000;  // in 16 s units: an hour is 225
+  p[8] = age > 255 ? 255 : static_cast<uint8_t>(age);
+  p[9] = static_cast<uint8_t>(offset);
+  for (uint16_t i = 0; i < 2; i++) {
+    const uint16_t off = offset + i;
+    HistoryBucket b;
+    if (off == 0) {
+      b = this->history_current_();
+    } else if (off <= last) {
+      b = h.buckets[(h.current + HISTORY_NUMBER_WRAP - off) % HISTORY_NUMBER_WRAP % HISTORY_BUCKETS];
+    } else {
+      memset(&b, 0xFF, sizeof(b));  // nothing stored this far back
+    }
+    memcpy(&p[10 + i * BUCKET_SIZE], &b, BUCKET_SIZE);
+  }
+  ESP_LOGV(TAG, "history: bucket %u offset %u of %u", h.current, offset, last);
 }
 
 void BLEDiag::build_status_() {
@@ -197,6 +392,16 @@ void BLEDiag::build_info_() {
   put_le16_(&p[12], this->boots_);
   put_le16_(&p[14], this->max_loop_ms_ > UINT16_MAX ? UINT16_MAX : this->max_loop_ms_);
   put_le16_(&p[16], this->ap_changes_);
+  // Share of the time since boot spent connected, in tenths of a percent; 0xFFFF = unknown
+  auto permille = [this](uint64_t up_ms) -> uint16_t {
+    return this->up_ms_ == 0 ? 0xFFFF : static_cast<uint16_t>(up_ms * 1000 / this->up_ms_);
+  };
+  put_le16_(&p[18], permille(this->wifi_up_ms_));
+#ifdef USE_API
+  put_le16_(&p[20], permille(this->api_up_ms_));
+#else
+  put_le16_(&p[20], 0xFFFF);
+#endif
   this->max_loop_ms_ = 0;
 
   ESP_LOGV(TAG, "info: ap=%02X%02X%02X boots=%u loop_max=%ums ap_changes=%u", p[6], p[7], p[8], this->boots_,
@@ -277,8 +482,12 @@ void BLEDiag::dump_config() {
                 "BLE Diag:\n"
                 "  Company ID: 0x%04X\n"
                 "  Device ID: %02X%02X%02X\n"
-                "  Protocol version: %u",
-                this->company_id_, this->device_id_[0], this->device_id_[1], this->device_id_[2], PROTOCOL_VERSION);
+                "  Protocol version: %u\n"
+                "  History: %s",
+                this->company_id_, this->device_id_[0], this->device_id_[1], this->device_id_[2], PROTOCOL_VERSION,
+                this->history_ ? "hourly, kept for a week across restarts" : "off");
+  if (HISTORY_BUCKET_MS != 3600 * 1000)
+    ESP_LOGW(TAG, "  History buckets are %us long, for testing; the app expects an hour", (unsigned) (HISTORY_BUCKET_MS / 1000));
 #ifdef USE_BLE_DIAG_OWN_ADVERTISING
   ESP_LOGCONFIG(TAG, "  Broadcast interval: %ums (scannable, not connectable)", (unsigned) this->broadcast_interval_ms_);
 #else

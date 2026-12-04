@@ -50,9 +50,46 @@ packet ignore it. With the default 1 s update, it goes out every 5 s.
 | 12     | 2    | boots            | uint16. Times the device has started since `ble_diag` was installed, kept across power cuts. |
 | 14     | 2    | max_loop_ms      | uint16. Longest time ESPHome's main loop took to come round, since the last info packet. Around 16 ms is idle; hundreds mean a component is blocking, which leads to task watchdog restarts. |
 | 16     | 2    | ap_changes       | uint16. Times it moved to a different access point since boot. |
-| 18     | 4    | reserved         | `0`. |
+| 18     | 2    | wifi_up_permille | uint16, info version 2+. Share of the time since boot on Wi-Fi, in tenths of a percent (0-1000). `0xFFFF` = unknown. Version 1 sends `0`. |
+| 20     | 2    | api_up_permille  | uint16, info version 2+. Same for the Home Assistant API. `0xFFFF` = no API in this config. |
 
 Decoders must accept longer info packets too, and reject shorter ones.
+
+## History packet
+
+With `history: true` (the default), the device keeps a bucket for each hour, for the last 168 hours (a week). Buckets are kept in RTC memory: they survive crashes, watchdog restarts and OTA updates, but not power cuts. History packets have their own magic nibble, `0xC`.
+
+When there's time for two broadcasts per update (the default 500 ms broadcast with a 1 s update), a history packet goes out halfway between status or info packets. Otherwise every other update sends one instead.
+
+Each packet carries two buckets, counted back from the hour being filled now. Packets alternate between two cursors:
+- one cycles through the last 24 hours
+- the other cycles through all 168
+
+| Offset | Size | Field          | Notes |
+|-------:|-----:|----------------|-------|
+| 0      | 2    | company_id     | As in the status packet. |
+| 2      | 1    | magic_version  | High nibble `0xC`, low nibble = history version. v1 → `0xC1`. |
+| 3      | 3    | device_id      | As in the status packet. |
+| 6      | 2    | current        | uint16. Number of the bucket being filled. Counts up by one an hour, carries on across soft restarts, and wraps from 65519 to 0 (65520 is a multiple of 168). Restarts from 0 after a power cut. |
+| 8      | 1    | age            | How far into the current bucket it is, in units of 16 s (225 = an hour). |
+| 9      | 1    | first_offset   | Which bucket comes first in this packet: 0 is the current (unfinished) one, 1 the hour before, and so on. The second bucket is `first_offset + 1`. |
+| 10     | 6    | bucket A       | The bucket at `first_offset`. |
+| 16     | 6    | bucket B       | The bucket at `first_offset + 1`. |
+
+Each bucket:
+
+| Byte | Field    | Notes |
+|-----:|----------|-------|
+| 0    | avg_rssi | Average Wi-Fi signal while connected, as positive dB (48 = -48 dBm). `0` = never connected that hour. |
+| 1    | min_rssi | Weakest Wi-Fi signal that hour, as positive dB. `0` = never connected. |
+| 2    | wifi_up  | Share of the hour on Wi-Fi, 0-200 (half a percent each). `255` marks an empty slot: nothing stored that far back, and the whole bucket is `0xFF`. |
+| 3    | api_up   | Same for the Home Assistant API. `255` = no API in this config. |
+| 4    | drops    | High nibble: Wi-Fi dropouts. Low nibble: API disconnects. Each stops at 15. |
+| 5    | events   | Bit 7: it started during this hour. Bits 4-6: worst main-loop stall (0 none, 1 ≥ 250 ms, 2 ≥ 500 ms, 3 ≥ 1 s, 4 ≥ 2 s, 5 ≥ 5 s). Bits 0-3: reset reason of the latest start this hour (see below). |
+
+The device has no clock. The phone places a bucket by when the packet arrived: the current bucket started `age` ago, and bucket `n` started `n` hours before that. Hours are counted in the device's running time, so time spent restarting (a few seconds each) is left out.
+
+The bucket the device's history began in is marked as a start, usually with reset reason "power on". That marks when the history began, not a fault.
 
 ## Reset reasons (`esp_reset_reason_t`)
 
@@ -84,3 +121,4 @@ Decoders must accept longer info packets too, and reject shorter ones.
 - **Memory leak:** `min_free_heap_kb` dropping steadily over hours.
 - **Device offline from Wi-Fi but alive:** still advertising, but flag bit0 clear.
 - **Device dead:** no advertisements at all.
+- **Time off Wi-Fi, dropouts and restarts while no phone was listening:** from history packets.

@@ -19,8 +19,50 @@ static constexpr uint8_t MAGIC = 0xE0;
 static constexpr size_t PAYLOAD_SIZE = 22;
 /// Every INFO_EVERY-th update sends the info packet (magic 0xD) instead of the status packet.
 static constexpr uint8_t INFO_MAGIC = 0xD0;
-static constexpr uint8_t INFO_VERSION = 1;
+static constexpr uint8_t INFO_VERSION = 2;
 static constexpr uint8_t INFO_EVERY = 5;
+/// History packets (magic 0xC) carry two of the hourly buckets the device keeps for itself.
+static constexpr uint8_t HISTORY_MAGIC = 0xC0;
+static constexpr uint8_t HISTORY_VERSION = 1;
+static constexpr uint16_t HISTORY_BUCKETS = 168;  // a week of hours
+// Only for testing: the app assumes hours, so don't change it on real devices
+#ifndef BLE_DIAG_BUCKET_MS
+#define BLE_DIAG_BUCKET_MS (3600 * 1000)
+#endif
+static constexpr uint32_t HISTORY_BUCKET_MS = BLE_DIAG_BUCKET_MS;
+static constexpr size_t BUCKET_SIZE = 6;
+/// The newest this many buckets (a day) are sent more often than the rest; see build_history_().
+static constexpr uint16_t HISTORY_RECENT = 24;
+
+/// One hour of history. Kept in RTC memory so it survives crashes, watchdog restarts and OTA updates.
+/// Byte layout: see PROTOCOL.md.
+struct HistoryBucket {
+  uint8_t avg_rssi;  // -dBm while connected; 0 = never connected that hour
+  uint8_t min_rssi;  // -dBm, weakest; 0 = never connected
+  uint8_t wifi_up;   // share of the hour on Wi-Fi, 0-200 (half percent)
+  uint8_t api_up;    // same for the Home Assistant API; 255 = no API in this config
+  uint8_t drops;     // high nibble Wi-Fi drops, low nibble API drops, each saturating at 15
+  uint8_t events;    // bit 7 started this hour, bits 4-6 worst main-loop stall level, bits 0-3 reset reason
+};
+static_assert(sizeof(HistoryBucket) == BUCKET_SIZE, "bucket layout");
+
+/// What survives a soft restart: finished buckets and the one being filled.
+struct HistoryState {
+  uint32_t magic;
+  uint16_t current;  // number of the bucket being filled; counts up, wraps at 65536
+  uint16_t filled;   // finished buckets stored, up to HISTORY_BUCKETS
+  uint32_t elapsed_ms;
+  uint32_t wifi_up_ms;
+  uint32_t api_up_ms;
+  int32_t rssi_sum;
+  uint16_t rssi_count;
+  uint8_t rssi_min;  // -dBm, weakest so far; 0 = none
+  uint8_t drops;
+  uint8_t events;
+  uint8_t reserved[3];
+  HistoryBucket buckets[HISTORY_BUCKETS];  // bucket n is at n % HISTORY_BUCKETS
+  uint32_t magic_end;
+};
 
 class BLEDiag : public PollingComponent {
  public:
@@ -32,6 +74,7 @@ class BLEDiag : public PollingComponent {
 
   void set_company_id(uint16_t company_id) { this->company_id_ = company_id; }
   void set_broadcast_interval(uint32_t ms) { this->broadcast_interval_ms_ = ms; }
+  void set_history(bool history) { this->history_ = history; }
   void set_esphome_version(uint8_t year, uint8_t month, uint8_t patch) {
     this->esphome_version_[0] = year;
     this->esphome_version_[1] = month;
@@ -58,6 +101,24 @@ class BLEDiag : public PollingComponent {
 
   void build_status_();
   void build_info_();
+  void build_history_();
+  void send_();
+
+  // Hourly history (see HistoryState)
+  bool history_{true};
+  void history_start_();
+  void history_tick_(uint32_t gap_ms, bool wifi, bool api);
+  void history_close_bucket_();
+  HistoryBucket history_current_() const;
+  uint16_t recent_offset_{0};
+  uint16_t sweep_offset_{0};
+  bool sweep_turn_{false};
+  bool history_turn_{false};
+
+  // Connected time since boot, for the info packet
+  uint64_t up_ms_{0};
+  uint64_t wifi_up_ms_{0};
+  uint64_t api_up_ms_{0};
 
   // For the info packet
   uint8_t esphome_version_[3]{};  // year - 2000, month, patch; 0s if unknown

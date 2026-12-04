@@ -35,7 +35,25 @@ ble_diag:
   update_interval: 1s         # how often the broadcast values refresh (default 1s)
   broadcast_interval: 500ms   # how often the broadcast goes out (default 500ms, 100ms to 10s)
   company_id: 0xFFFF          # Bluetooth company ID in the packet (default 0xFFFF, the "testing" ID)
+  history: true               # keep a week of hourly health on the device (default true)
 ```
+
+### History
+
+With `history: true`, the device keeps its own record of each hour for the last week:
+- Wi-Fi signal (average and weakest)
+- time on Wi-Fi and on Home Assistant
+- dropouts
+- restarts, with the reason
+- main-loop stalls
+
+It broadcasts this alongside its live readings. When the ESP Diag app hasn't been nearby for a while (for example overnight, or with the app closed), it fills in the gap the next time it hears the device:
+- the last day within about half a minute
+- the whole week within about three minutes
+
+The record is kept in RTC memory, about 1 KB. It survives crashes, watchdog restarts and OTA updates, but not power cuts.
+
+History packets take every other broadcast, so live readings go out about once a second instead of twice. Set `history: false` to turn it off.
 
 ### Radio use
 

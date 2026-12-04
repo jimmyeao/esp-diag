@@ -8,7 +8,16 @@ packages:
 web_server:
   port: 80
 
+# To test history quickly, add this to make its buckets a minute long instead of an hour. The app still
+# treats them as hours, so check them with a BLE scanner, not the app.
+# esphome:
+#   platformio_options:
+#     build_flags:
+#       - -DBLE_DIAG_BUCKET_MS=60000
+
 button:
+  - platform: restart
+    name: "Restart"
   - platform: template
     name: "Simulate Wi-Fi dropout"
     id: simulate_dropout
