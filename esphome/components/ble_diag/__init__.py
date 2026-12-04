@@ -73,6 +73,9 @@ async def to_code(config):
         esp32_ble.register_gap_event_handler(parent, var)
     request_bluetooth()
     _prefer_psram_for_bluetooth()
+    # Keep crash details for the crash packet: see the end of ble_diag.cpp
+    for symbol in ("panic_arch_fill_info", "panic_soc_fill_info"):
+        cg.add_build_flag(f"-Wl,--wrap={symbol}")
 
 
 def _shares_advertising() -> bool:

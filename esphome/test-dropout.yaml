@@ -26,3 +26,16 @@ button:
       - wifi.disable:
       - delay: 20s
       - wifi.enable:
+  # Crash tests for the crash packet: a null pointer write, and a hang the task watchdog catches
+  - platform: template
+    name: "Crash (null pointer)"
+    on_press:
+      - lambda: |-
+          volatile uint32_t *p = nullptr;
+          *p = 1;
+  - platform: template
+    name: "Hang (task watchdog)"
+    on_press:
+      - lambda: |-
+          uint32_t start = millis();
+          while (millis() - start < 60000) {}

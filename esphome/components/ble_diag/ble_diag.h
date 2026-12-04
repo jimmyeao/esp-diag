@@ -28,6 +28,25 @@ static constexpr uint8_t NAME_VERSION = 1;
 static constexpr uint8_t NAME_EVERY = 30;
 static constexpr size_t NAME_PART_SIZE = 15;
 static constexpr uint8_t NAME_PARTS = 2;
+/// Crash packets (magic 0xA) say how the device last crashed, every NAME_EVERY updates (half way between
+/// name packets), for as long as it's been running since that crash.
+static constexpr uint8_t CRASH_MAGIC = 0xA0;
+static constexpr uint8_t CRASH_VERSION = 1;
+static constexpr size_t CRASH_TASK_SIZE = 9;
+
+/// What the panic handler saves about a crash, for the next start to broadcast. See ble_diag.cpp.
+struct CrashRecord {
+  uint32_t magic;
+  uint8_t kind;   // see PROTOCOL.md: 1 fault, 2 abort, 3 interrupt watchdog, 4 task watchdog, 5 other
+  uint8_t core;
+  uint8_t cause;  // exccause (Xtensa) or mcause (RISC-V); 255 = none
+  uint8_t flags;  // bit 0: it touched memory near address 0 (a null pointer); bit 1: RISC-V chip
+  uint32_t pc;
+  char task[CRASH_TASK_SIZE];  // not 0-terminated when it fills the space
+  uint8_t reserved[3];
+  uint32_t magic_end;
+};
+
 /// History packets (magic 0xC) carry two of the hourly buckets the device keeps for itself.
 static constexpr uint8_t HISTORY_MAGIC = 0xC0;
 static constexpr uint8_t HISTORY_VERSION = 1;
@@ -112,6 +131,9 @@ class BLEDiag : public PollingComponent {
   /// Returns how many parts the name takes.
   uint8_t build_name_(uint8_t part);
   uint8_t name_updates_{0};
+  void build_crash_();
+  bool crashed_{false};  // started after a crash that saved a record, kept in crash_
+  CrashRecord crash_{};
   void send_();
 
   // Hourly history (see HistoryState)

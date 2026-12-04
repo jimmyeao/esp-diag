@@ -111,6 +111,35 @@ Names over 15 bytes go out in two parts, on consecutive updates. Join the parts 
 the trailing zeros. A part can end part way through a character, so decode the joined bytes, not
 each part.
 
+## Crash packet
+
+When the device restarted because of a crash or a watchdog, and it managed to save the details, it
+sends a **crash packet** every 30 updates, half way between name packets, for as long as it keeps
+running. The details are saved in RTC memory by ESP-IDF's panic handler, so they survive the restart
+but not a power cut, and they're used up by the start that follows the crash. Crash packets have their
+own magic nibble, `0xA`.
+
+| Offset | Size | Field         | Notes |
+|-------:|-----:|---------------|-------|
+| 0      | 2    | company_id    | As in the status packet. |
+| 2      | 1    | magic_version | High nibble `0xA`, low nibble = version. v1 → `0xA1`. |
+| 3      | 3    | device_id     | As in the status packet. |
+| 6      | 1    | kind_core     | High nibble: what happened (below). Low nibble: the CPU core it happened on. |
+| 7      | 1    | cause         | For kind 1: the CPU's exception cause, `EXCCAUSE` on Xtensa chips (ESP32, S2, S3) or `mcause` on RISC-V chips (C3, C6, H2). `255` otherwise. |
+| 8      | 4    | pc            | uint32. Code address where it happened. For `abort()`, the address that called it. Decode it against the firmware's `.elf`, for example with `addr2line`. |
+| 12     | 1    | flags         | bit0: it read or wrote memory near address 0, almost always a null pointer · bit1: RISC-V chip, so `cause` is `mcause` · bits 2-7 reserved (0) |
+| 13     | 9    | task          | Name of the FreeRTOS task that was running, such as `loopTask` (ESPHome's main loop). Padded with `0`; not terminated when it's 9 bytes long. |
+
+Kinds:
+
+| Value | Meaning |
+|------:|---------|
+| 1 | CPU exception, such as a bad memory access (Xtensa `LoadProhibited` is cause 28, `StoreProhibited` 29) |
+| 2 | `abort()` was called, for example by a failed `assert` or running out of memory in C++ |
+| 3 | Interrupt watchdog: interrupts were blocked too long |
+| 4 | Task watchdog: a task (usually `loopTask`) didn't let others run for too long |
+| 5 | Other chip-level fault, such as a cache error |
+
 ## Reset reasons (`esp_reset_reason_t`)
 
 | Value | Meaning | What it usually tells you |
@@ -137,7 +166,7 @@ each part.
 - **Weak signal:** `wifi_rssi` below about -75 dBm.
 - **Dropouts:** `wifi_drops` or `api_drops` going up between two scans.
 - **Crash / reboot loop:** `uptime_s` going *down* between two scans, plus
-  `reset_reason` saying why.
+  `reset_reason` saying why, and crash packets saying where.
 - **Memory leak:** `min_free_heap_kb` dropping steadily over hours.
 - **Device offline from Wi-Fi but alive:** still advertising, but flag bit0 clear.
 - **Device dead:** no advertisements at all.

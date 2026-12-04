@@ -5,7 +5,7 @@ in its Bluetooth advertisements:
 
 - Wi-Fi signal strength and channel
 - Wi-Fi dropouts and Home Assistant disconnects since boot
-- Why it last restarted (crash, hang, brownout, power-on…)
+- Why it last restarted (crash, hang, brownout, power-on…), and after a crash, what kind, where in the code and in which task
 - Uptime
 - Free memory, and the lowest it has been since boot
 - Which Wi-Fi access point it's on, and how often it has switched (useful on mesh networks)
@@ -86,7 +86,8 @@ The byte layout, and what each field can tell you, is in [PROTOCOL.md](PROTOCOL.
 - [`esphome/example.yaml`](esphome/example.yaml): a minimal device using it.
 - [`esphome/test-dropout.yaml`](esphome/test-dropout.yaml): a test build with a button that takes the
   device off Wi-Fi for 20 s, for testing the dropout counter without turning your router off.
-  For testing only; don't add it to real devices.
+  It also has buttons that crash the device (a null pointer) and hang it (caught by the task watchdog), for
+  testing crash packets. For testing only; don't add it to real devices.
 
 ## Licence
 

@@ -3,12 +3,22 @@
 #ifdef USE_ESP32
 
 #include <algorithm>
+#include <cinttypes>
 #include <cstring>
 #include <vector>
 
 #include <esp_attr.h>
 #include <esp_heap_caps.h>
+#include <esp_private/panic_internal.h>
+#include <esp_private/system_internal.h>
 #include <esp_system.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#if CONFIG_IDF_TARGET_ARCH_XTENSA
+#include <xtensa_context.h>
+#elif CONFIG_IDF_TARGET_ARCH_RISCV
+#include <riscv/rvruntime-frames.h>
+#endif
 
 #include "esphome/components/esp32_ble/ble.h"
 #include "esphome/core/application.h"
@@ -35,6 +45,10 @@ static constexpr uint32_t HISTORY_STATE_MAGIC = 0xB1D1A601;
 static RTC_NOINIT_ATTR HistoryState rtc_history;
 // Bucket numbers wrap here rather than at 65536, so number % HISTORY_BUCKETS stays in step with the ring.
 static constexpr uint32_t HISTORY_NUMBER_WRAP = HISTORY_BUCKETS * (65536 / HISTORY_BUCKETS);
+
+// Written by the panic handler (see record_crash() below), read at the next start. Survives soft restarts only.
+static constexpr uint32_t CRASH_RECORD_MAGIC = 0xB1DCA501;
+static RTC_NOINIT_ATTR CrashRecord rtc_crash;
 
 static uint8_t nibble_inc(uint8_t drops, bool high) {
   const uint8_t n = high ? drops >> 4 : drops & 0x0F;
@@ -75,6 +89,18 @@ void BLEDiag::setup() {
 
   if (this->history_)
     this->history_start_();
+
+  // A record from the panic handler only counts if this start was that crash; then it's used up
+  const esp_reset_reason_t reason = esp_reset_reason();
+  const bool crash_start = reason == ESP_RST_PANIC || reason == ESP_RST_INT_WDT || reason == ESP_RST_TASK_WDT ||
+                           reason == ESP_RST_WDT || reason == ESP_RST_CPU_LOCKUP;
+  if (crash_start && rtc_crash.magic == CRASH_RECORD_MAGIC && rtc_crash.magic_end == CRASH_RECORD_MAGIC) {
+    this->crashed_ = true;
+    this->crash_ = rtc_crash;
+    ESP_LOGW(TAG, "Last crash: kind %u, cause %u, at 0x%08" PRIX32 " in task %.*s", this->crash_.kind,
+             this->crash_.cause, this->crash_.pc, (int) CRASH_TASK_SIZE, this->crash_.task);
+  }
+  rtc_crash.magic = 0;
 
 #ifdef USE_BLE_DIAG_OWN_ADVERTISING
   // In units of 0.625 ms, within what Bluetooth allows (20 ms to 10.24 s)
@@ -191,6 +217,8 @@ void BLEDiag::update() {
     const uint8_t part = this->name_updates_ - NAME_EVERY;
     if (part + 1 >= this->build_name_(part))
       this->name_updates_ = 0;
+  } else if (this->crashed_ && this->name_updates_ == NAME_EVERY / 2) {
+    this->build_crash_();
   } else if (++this->updates_ >= INFO_EVERY) {
     this->updates_ = 0;
     this->build_info_();
@@ -230,6 +258,21 @@ uint8_t BLEDiag::build_name_(uint8_t part) {
   if (start < len)
     memcpy(&p[7], name.c_str() + start, std::min(NAME_PART_SIZE, len - start));
   return parts;
+}
+
+void BLEDiag::build_crash_() {
+  std::vector<uint8_t> &p = this->payload_;
+  p.assign(PAYLOAD_SIZE, 0);
+  put_le16_(&p[0], this->company_id_);
+  p[2] = CRASH_MAGIC | CRASH_VERSION;
+  p[3] = this->device_id_[0];
+  p[4] = this->device_id_[1];
+  p[5] = this->device_id_[2];
+  p[6] = static_cast<uint8_t>(this->crash_.kind << 4 | (this->crash_.core & 0x0F));
+  p[7] = this->crash_.cause;
+  put_le32_(&p[8], this->crash_.pc);
+  p[12] = this->crash_.flags;
+  memcpy(&p[13], this->crash_.task, CRASH_TASK_SIZE);
 }
 
 void BLEDiag::send_() {
@@ -546,5 +589,119 @@ void BLEDiag::put_le32_(uint8_t *out, uint32_t value) {
 }
 
 }  // namespace esphome::ble_diag
+
+// Crash details. ESP-IDF's panic handler fills in a panic_info_t, from panic_arch_fill_info() for CPU exceptions
+// or panic_soc_fill_info() for watchdogs and other chip-level faults. Both are wrapped (see __init__.py) to keep
+// what it found, plus the task that was running, in RTC memory for the next start. ESPHome's own crash handler
+// wraps esp_panic_handler(), so this stays out of its way. Runs in the panic handler: no flash, no logging.
+extern "C" {
+extern bool g_panic_abort;
+extern char *g_panic_abort_details;
+}
+
+namespace esphome::ble_diag {
+
+static uint32_t IRAM_ATTR parse_abort_pc(const char *details) {
+  // "abort() was called at PC 0x400d1234 on core 1": the caller is more use than abort() itself
+  if (details == nullptr)
+    return 0;
+  for (const char *c = details; c[0] != 0; c++) {
+    if (c[0] == '0' && c[1] == 'x') {
+      uint32_t pc = 0;
+      for (c += 2;; c++) {
+        const char h = *c;
+        if (h >= '0' && h <= '9') {
+          pc = pc << 4 | (h - '0');
+        } else if (h >= 'a' && h <= 'f') {
+          pc = pc << 4 | (h - 'a' + 10);
+        } else if (h >= 'A' && h <= 'F') {
+          pc = pc << 4 | (h - 'A' + 10);
+        } else {
+          return pc;
+        }
+      }
+    }
+  }
+  return 0;
+}
+
+static void IRAM_ATTR record_crash(void *frame, panic_info_t *info) {
+  CrashRecord &r = rtc_crash;
+  r.magic = 0;
+  r.core = static_cast<uint8_t>(info->core);
+  r.pc = reinterpret_cast<uint32_t>(info->addr);
+  r.cause = 255;
+#if CONFIG_IDF_TARGET_ARCH_RISCV
+  r.flags = 0x02;  // the cause is RISC-V's mcause, not Xtensa's EXCCAUSE
+#else
+  r.flags = 0;
+#endif
+  if (g_panic_abort) {
+    // The task watchdog aborts on the core that's stuck, and leaves a hint for the reset reason
+    r.kind = esp_reset_reason_get_hint() == ESP_RST_TASK_WDT ? 4 : 2;
+    if (r.kind == 2) {
+      const uint32_t caller = parse_abort_pc(g_panic_abort_details);
+      if (caller != 0)
+        r.pc = caller;
+    }
+  } else {
+    switch (info->exception) {
+      case PANIC_EXCEPTION_FAULT:
+        r.kind = info->pseudo_excause ? 5 : 1;
+        break;
+      case PANIC_EXCEPTION_ABORT:
+        r.kind = 2;
+        break;
+      case PANIC_EXCEPTION_IWDT:
+        r.kind = 3;
+        break;
+      case PANIC_EXCEPTION_TWDT:
+        r.kind = 4;
+        break;
+      default:
+        r.kind = 5;
+        break;
+    }
+    if (r.kind == 1 && frame != nullptr) {
+#if CONFIG_IDF_TARGET_ARCH_XTENSA
+      const XtExcFrame *f = static_cast<const XtExcFrame *>(frame);
+      r.cause = static_cast<uint8_t>(f->exccause);
+      // LoadProhibited, StoreProhibited
+      if ((f->exccause == 28 || f->exccause == 29) && f->excvaddr < 0x1000)
+        r.flags |= 0x01;
+#elif CONFIG_IDF_TARGET_ARCH_RISCV
+      const RvExcFrame *f = static_cast<const RvExcFrame *>(frame);
+      r.cause = static_cast<uint8_t>(f->mcause & 0xFF);
+      // Load and store access faults
+      if ((f->mcause == 5 || f->mcause == 7) && f->mtval < 0x1000)
+        r.flags |= 0x01;
+#endif
+    }
+  }
+  memset(r.task, 0, CRASH_TASK_SIZE);
+  TaskHandle_t task = xTaskGetCurrentTaskHandleForCore(info->core);
+  const char *name = task != nullptr ? pcTaskGetName(task) : nullptr;
+  for (size_t i = 0; name != nullptr && i < CRASH_TASK_SIZE && name[i] != 0; i++)
+    r.task[i] = name[i];
+  r.magic = CRASH_RECORD_MAGIC;
+  r.magic_end = CRASH_RECORD_MAGIC;
+}
+
+}  // namespace esphome::ble_diag
+
+extern "C" {
+void __real_panic_arch_fill_info(void *frame, panic_info_t *info);
+void __real_panic_soc_fill_info(void *frame, panic_info_t *info);
+
+void IRAM_ATTR __wrap_panic_arch_fill_info(void *frame, panic_info_t *info) {
+  __real_panic_arch_fill_info(frame, info);
+  esphome::ble_diag::record_crash(frame, info);
+}
+
+void IRAM_ATTR __wrap_panic_soc_fill_info(void *frame, panic_info_t *info) {
+  __real_panic_soc_fill_info(frame, info);
+  esphome::ble_diag::record_crash(frame, info);
+}
+}
 
 #endif  // USE_ESP32
