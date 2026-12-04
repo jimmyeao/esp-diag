@@ -19,7 +19,7 @@ automatically.
 | 0      | 2    | company_id       | `0xFFFF` by default (Bluetooth SIG "testing" ID). Configurable. |
 | 2      | 1    | magic_version    | High nibble `0xE` = magic, low nibble = version. v1 → `0xE1`. |
 | 3      | 3    | device_id        | Last 3 bytes of the Wi-Fi MAC. iOS hides BLE MACs, so this is how the app tells devices apart and matches them to Home Assistant. |
-| 6      | 1    | flags            | bit0 Wi-Fi connected · bit1 Home Assistant API client connected · bits 2-7 reserved (0) |
+| 6      | 1    | flags            | bit0 Wi-Fi connected · bit1 Home Assistant API client connected · bit2 fallback hotspot (`ap:`) is on · bits 3-7 reserved (0) |
 | 7      | 1    | wifi_rssi        | int8 dBm. `-127` = not connected / unknown. |
 | 8      | 1    | wifi_channel     | uint8. `0` = unknown. |
 | 9      | 2    | wifi_drops       | uint16. Wi-Fi disconnects since boot (saturates at 65535). |

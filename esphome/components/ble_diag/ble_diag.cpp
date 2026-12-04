@@ -338,6 +338,9 @@ void BLEDiag::build_status_() {
     int32_t ch = wifi::global_wifi_component->get_wifi_channel();
     channel = (ch > 0 && ch <= 255) ? static_cast<uint8_t>(ch) : 0;
   }
+  // Its fallback hotspot is up: the app can tell people to join it and fix the Wi-Fi settings
+  if (wifi::global_wifi_component != nullptr && wifi::global_wifi_component->is_ap_active())
+    flags |= 0x04;
 #endif
 #ifdef USE_API
   if (api::global_api_server != nullptr && api::global_api_server->is_connected())
