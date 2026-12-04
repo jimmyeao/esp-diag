@@ -83,7 +83,7 @@ Each bucket:
 |-----:|----------|-------|
 | 0    | avg_rssi | Average Wi-Fi signal while connected, as positive dB (48 = -48 dBm). `0` = never connected that hour. |
 | 1    | min_rssi | Weakest Wi-Fi signal that hour, as positive dB. `0` = never connected. |
-| 2    | wifi_up  | Share of the hour on Wi-Fi, 0-200 (half a percent each). `255` marks an empty slot: nothing stored that far back, and the whole bucket is `0xFF`. |
+| 2    | wifi_up  | Share of the hour on Wi-Fi, 0-200 (half a percent each). Up to two minutes of connecting after a restart count as on Wi-Fi. `255` with the rest of the bucket not all `0xFF`: no Wi-Fi in this config (such as Ethernet). `255` with the whole bucket `0xFF` marks an empty slot: nothing stored that far back. |
 | 3    | api_up   | Same for the Home Assistant API. `255` = no API in this config. |
 | 4    | drops    | High nibble: Wi-Fi dropouts. Low nibble: API disconnects. Each stops at 15. |
 | 5    | events   | Bit 7: it started during this hour. Bits 4-6: worst main-loop stall (0 none, 1 ≥ 250 ms, 2 ≥ 500 ms, 3 ≥ 1 s, 4 ≥ 2 s, 5 ≥ 5 s). Bits 0-3: reset reason of the latest start this hour (see below). |

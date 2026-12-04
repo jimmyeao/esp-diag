@@ -121,6 +121,7 @@ class BLEDiag : public PollingComponent {
 
   // Edge detection for drop counters, polled from loop()
   bool wifi_was_connected_{false};
+  bool wifi_connected_since_boot_{false};  // the hourly history doesn't count connecting after a restart as off
   bool api_was_connected_{false};
   uint16_t wifi_drops_{0};
   uint16_t api_drops_{0};

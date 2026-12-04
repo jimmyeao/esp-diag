@@ -141,6 +141,8 @@ void BLEDiag::loop() {
     }
     this->wifi_was_connected_ = connected;
     wifi_now = connected;
+    if (connected)
+      this->wifi_connected_since_boot_ = true;
   }
 #endif
 #ifdef USE_API
@@ -162,8 +164,12 @@ void BLEDiag::loop() {
     this->wifi_up_ms_ += gap;
   if (api_now)
     this->api_up_ms_ += gap;
-  if (this->history_)
-    this->history_tick_(gap, wifi_now, api_now);
+  if (this->history_) {
+    // Connecting after a restart (an update, say) is starting up, not dropping off: up to two minutes of it
+    // count as on Wi-Fi in the hourly history. The info packet's share since boot still counts it.
+    const bool starting = !this->wifi_connected_since_boot_ && now < 120000;
+    this->history_tick_(gap, wifi_now || starting, api_now);
+  }
 }
 
 void BLEDiag::update() {
@@ -334,7 +340,11 @@ HistoryBucket BLEDiag::history_current_() const {
     const uint64_t v = static_cast<uint64_t>(up_ms) * 200 / h.elapsed_ms;
     return v > 200 ? 200 : static_cast<uint8_t>(v);
   };
+#ifdef USE_WIFI
   b.wifi_up = share(h.wifi_up_ms);
+#else
+  b.wifi_up = 255;  // no Wi-Fi (Ethernet, say): nothing to say about it
+#endif
 #ifdef USE_API
   b.api_up = share(h.api_up_ms);
 #else
