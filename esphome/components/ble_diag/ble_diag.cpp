@@ -11,6 +11,7 @@
 #include <esp_system.h>
 
 #include "esphome/components/esp32_ble/ble.h"
+#include "esphome/core/application.h"
 #include "esphome/core/hal.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
@@ -184,8 +185,13 @@ void BLEDiag::update() {
     }
   }
 
-  this->updates_++;
-  if (this->updates_ >= INFO_EVERY) {
+  // The name now and then, in place of a status packet: two parts in a row, every NAME_EVERY updates
+  this->name_updates_++;
+  if (this->name_updates_ >= NAME_EVERY) {
+    const uint8_t part = this->name_updates_ - NAME_EVERY;
+    if (part + 1 >= this->build_name_(part))
+      this->name_updates_ = 0;
+  } else if (++this->updates_ >= INFO_EVERY) {
     this->updates_ = 0;
     this->build_info_();
   } else {
@@ -199,6 +205,31 @@ void BLEDiag::update() {
       this->send_();
     });
   }
+}
+
+uint8_t BLEDiag::build_name_(uint8_t part) {
+  // The friendly name if there is one ("Garage Door"), else the node name ("garage-door")
+  const StringRef &friendly = App.get_friendly_name();
+  const StringRef &name = friendly.empty() ? App.get_name() : friendly;
+  size_t len = std::min(name.size(), NAME_PART_SIZE * NAME_PARTS);
+  // Don't cut a UTF-8 character in half
+  while (len > 0 && len < name.size() && (static_cast<uint8_t>(name.c_str()[len]) & 0xC0) == 0x80)
+    len--;
+  const uint8_t parts = len <= NAME_PART_SIZE ? 1 : 2;
+
+  std::vector<uint8_t> &p = this->payload_;
+  p.assign(PAYLOAD_SIZE, 0);
+  put_le16_(&p[0], this->company_id_);
+  p[2] = NAME_MAGIC | NAME_VERSION;
+  p[3] = this->device_id_[0];
+  p[4] = this->device_id_[1];
+  p[5] = this->device_id_[2];
+  part = part % parts;
+  p[6] = static_cast<uint8_t>(part << 4 | parts);
+  const size_t start = part * NAME_PART_SIZE;
+  if (start < len)
+    memcpy(&p[7], name.c_str() + start, std::min(NAME_PART_SIZE, len - start));
+  return parts;
 }
 
 void BLEDiag::send_() {

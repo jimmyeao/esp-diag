@@ -21,6 +21,13 @@ static constexpr size_t PAYLOAD_SIZE = 22;
 static constexpr uint8_t INFO_MAGIC = 0xD0;
 static constexpr uint8_t INFO_VERSION = 2;
 static constexpr uint8_t INFO_EVERY = 5;
+/// Name packets (magic 0xB) carry the device's name in up to NAME_PARTS parts of NAME_PART_SIZE bytes, every
+/// NAME_EVERY updates, so phones get it without asking (the scan response often doesn't reach distant phones).
+static constexpr uint8_t NAME_MAGIC = 0xB0;
+static constexpr uint8_t NAME_VERSION = 1;
+static constexpr uint8_t NAME_EVERY = 30;
+static constexpr size_t NAME_PART_SIZE = 15;
+static constexpr uint8_t NAME_PARTS = 2;
 /// History packets (magic 0xC) carry two of the hourly buckets the device keeps for itself.
 static constexpr uint8_t HISTORY_MAGIC = 0xC0;
 static constexpr uint8_t HISTORY_VERSION = 1;
@@ -102,6 +109,9 @@ class BLEDiag : public PollingComponent {
   void build_status_();
   void build_info_();
   void build_history_();
+  /// Returns how many parts the name takes.
+  uint8_t build_name_(uint8_t part);
+  uint8_t name_updates_{0};
   void send_();
 
   // Hourly history (see HistoryState)

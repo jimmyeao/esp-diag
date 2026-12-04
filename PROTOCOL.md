@@ -10,7 +10,8 @@ and may use 4 more for "appearance" if `esp32_ble_server` is in the config.
 The manufacturer data block costs 2 bytes of header plus its payload, so the
 payload is kept to **22 bytes**. That leaves 31 - 3 - 4 - 2 - 22 = 0 spare bytes
 in the worst case. The device name goes in the scan response, which iOS reads
-automatically.
+automatically. Scan responses are often missed at long range, so the name is
+also sent in name packets (below).
 
 ## Layout (all multi-byte values little-endian)
 
@@ -90,6 +91,25 @@ Each bucket:
 The device has no clock. The phone places a bucket by when the packet arrived: the current bucket started `age` ago, and bucket `n` started `n` hours before that. Hours are counted in the device's running time, so time spent restarting (a few seconds each) is left out.
 
 The bucket the device's history began in is marked as a start, usually with reset reason "power on". That marks when the history began, not a fault.
+
+## Name packet
+
+Every 30 updates the device sends its name in **name packets**, in place of status packets, so a
+phone that never gets the scan response still learns it. With the default 1 s update, that's every
+30 s. The friendly name is used, or the node name if there's none, cut to 30 bytes at a UTF-8
+character boundary. Name packets have their own magic nibble, `0xB`.
+
+| Offset | Size | Field         | Notes |
+|-------:|-----:|---------------|-------|
+| 0      | 2    | company_id    | As in the status packet. |
+| 2      | 1    | magic_version | High nibble `0xB`, low nibble = version. v1 → `0xB1`. |
+| 3      | 3    | device_id     | As in the status packet. |
+| 6      | 1    | part          | High nibble: this part, from 0. Low nibble: how many parts (1 or 2). |
+| 7      | 15   | text          | UTF-8 bytes of this part of the name, padded with `0`. |
+
+Names over 15 bytes go out in two parts, on consecutive updates. Join the parts in order and drop
+the trailing zeros. A part can end part way through a character, so decode the joined bytes, not
+each part.
 
 ## Reset reasons (`esp_reset_reason_t`)
 
